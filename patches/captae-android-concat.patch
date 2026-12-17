@@ -1,0 +1,272 @@
+diff --git a/crates/captae-core/src/ffmpeg.rs b/crates/captae-core/src/ffmpeg.rs
+index d970d8f..b9f7dba 100644
+--- a/crates/captae-core/src/ffmpeg.rs
++++ b/crates/captae-core/src/ffmpeg.rs
+@@ -671,16 +671,17 @@ pub async fn concat(tools: &Toolbox, inputs: &[PathBuf], out_dir: Option<&Path>,
+     if concat_compatible(&infos) {
+         let ext = first.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_else(|| "mp4".into());
+         let out = out_path(first, out_dir, &suffix, &ext);
+-        let list = std::env::temp_dir().join(format!("captae-concat-{}.txt", crate::util::now_ms()));
++        // Android 上 std::env::temp_dir() 指向不可写的 /data/local/tmp，把清单写在输出文件同目录，并用 Partial 确保取消或出错时也清理
++        let list_dir = out.parent().unwrap_or_else(|| Path::new("."));
++        let list = list_dir.join(format!(".captae-concat-{}-{}.txt", std::process::id(), crate::util::now_ms()));
+         let body: String = inputs.iter().map(|f| format!("file '{}'\n", f.display().to_string().replace('\'', "'\\''"))).collect();
+         tokio::fs::write(&list, body).await?;
++        let _list_guard = crate::tasks::Partial::new(&list);
+         let mut mid: Vec<String> = ["-map", "0", "-c", "copy"].map(String::from).to_vec();
+         if matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
+             mid.extend(["-movflags", "+faststart"].map(String::from));
+         }
+-        let r = job.run(&["-f".into(), "concat".into(), "-safe".into(), "0".into(), "-i".into(), list.display().to_string()], &mid, &out, on).await;
+-        let _ = tokio::fs::remove_file(&list).await;
+-        r?;
++        job.run(&["-f".into(), "concat".into(), "-safe".into(), "0".into(), "-i".into(), list.display().to_string()], &mid, &out, on).await?;
+         return Ok(out);
+     }
+     let out = out_path(first, out_dir, &suffix, "mp4");
+@@ -715,11 +716,44 @@ pub async fn concat(tools: &Toolbox, inputs: &[PathBuf], out_dir: Option<&Path>,
+     if any_audio {
+         mid.extend(["-map", "[a]", "-c:a", "aac", "-b:a", "192k"].map(String::from));
+     }
+-    mid.extend(["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart"].map(String::from));
++    let vcodec_args = concat_video_encoder_args(tools).await?;
++    mid.extend(vcodec_args);
++    mid.extend(["-movflags", "+faststart"].map(String::from));
+     job.run(&pre, &mid, &out, on).await?;
+     Ok(out)
+ }
+ 
++/// 从 `ffmpeg -encoders` 输出中挑选可用的视频编码器参数：优先 `libx264`（保持桌面端行为和显卡编码替换），
++/// Android 等 LGPL 构建缺少 `libx264` 时按顺序回退到 `libopenh264`、`h264_mediacodec`、`mpeg4`。
++fn pick_concat_video_encoder(encoders_stdout: &str) -> Option<Vec<String>> {
++    let has = |name: &str| {
++        encoders_stdout.lines().any(|l| {
++            let mut parts = l.split_whitespace();
++            let flags = parts.next().unwrap_or("");
++            flags.len() == 6 && flags.starts_with('V') && parts.next() == Some(name)
++        })
++    };
++    if has("libx264") {
++        Some(["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p"].map(String::from).to_vec())
++    } else if has("libopenh264") {
++        Some(["-c:v", "libopenh264", "-pix_fmt", "yuv420p"].map(String::from).to_vec())
++    } else if has("h264_mediacodec") {
++        Some(["-c:v", "h264_mediacodec", "-b:v", "4M", "-pix_fmt", "yuv420p"].map(String::from).to_vec())
++    } else if has("mpeg4") {
++        Some(["-c:v", "mpeg4", "-q:v", "4", "-pix_fmt", "yuv420p"].map(String::from).to_vec())
++    } else {
++        None
++    }
++}
++
++async fn concat_video_encoder_args(tools: &Toolbox) -> Result<Vec<String>> {
++    let mut c = tools.command(Tool::Ffmpeg)?;
++    c.args(["-hide_banner", "-encoders"]);
++    let out = crate::tools::output(&mut c).await?;
++    let stdout = String::from_utf8_lossy(&out.stdout);
++    pick_concat_video_encoder(&stdout).ok_or_else(|| anyhow::anyhow!(tr!("当前的 ffmpeg 不包含这个编码器")))
++}
++
+ /// 这个 ffmpeg 有没有某个滤镜（比如 Homebrew 的 ffmpeg 不带 libass，就没有 `subtitles`）。
+ pub async fn has_filter(tools: &Toolbox, name: &str) -> bool {
+     let Ok(mut c) = tools.command(Tool::Ffmpeg) else { return false };
+@@ -1414,6 +1448,20 @@ mod tests {
+         let p = convert_out_path(Path::new("/nonexistent/a/Sintel.mp4"), "ProRes 422", None).unwrap();
+         assert_eq!(p, Path::new("/nonexistent/a/Sintel.mov"));
+     }
++    #[test]
++    fn concat_encoder_fallback() {
++        let with_x264 = " V....D libx264              libx264 H.264\n V..... libopenh264          OpenH264\n V....D mpeg4                MPEG-4\n";
++        assert_eq!(pick_concat_video_encoder(with_x264).unwrap()[1], "libx264");
++        let with_openh264 = " V..... libopenh264          OpenH264\n V....D mpeg4                MPEG-4\n";
++        assert_eq!(pick_concat_video_encoder(with_openh264).unwrap()[1], "libopenh264");
++        let with_mediacodec = " V..... h264_mediacodec      H.264 Android MediaCodec\n V....D mpeg4                MPEG-4\n";
++        assert_eq!(pick_concat_video_encoder(with_mediacodec).unwrap()[1], "h264_mediacodec");
++        let with_mpeg4 = " V....D mpeg4                MPEG-4 part 2\n A....D aac                  AAC\n";
++        assert_eq!(pick_concat_video_encoder(with_mpeg4).unwrap()[1], "mpeg4");
++        let lgpl_no_video = " Encoders:\n V..... = Video\n A....D aac                  AAC\n A....D libmp3lame           MP3\n V....D mjpeg                MJPEG\n";
++        assert_eq!(pick_concat_video_encoder(lgpl_no_video), None);
++    }
++
+     #[test]
+     fn concat_check() {
+         let v = |w: u32, fps: f64, a: bool| Probe { kind: "video".into(), vcodec: Some("h264".into()), width: Some(w), height: Some(360), fps: Some(fps), has_audio: a, acodec: a.then(|| "aac".into()), sample_rate: a.then_some(44100), channels: a.then_some(2), ..Default::default() };
+diff --git a/crates/captae-mobile/src/concat.rs b/crates/captae-mobile/src/concat.rs
+new file mode 100644
+index 0000000..f1d6dc5
+--- /dev/null
++++ b/crates/captae-mobile/src/concat.rs
+@@ -0,0 +1,115 @@
++//! 视频拼接（Android / iOS）：把 `captae_core::ffmpeg::concat` 通过 UniFFI 暴露给 Kotlin / Swift，
++//! 支持进度回调（限频）和取消（`CancelToken`，取消时马上中止 ffmpeg 并清理半成品和临时拼接清单）。
++
++use crate::{AbortOnDrop, CancelToken, MobileCore, MobileError, MobileFailure};
++use captae_core::tr;
++use std::path::PathBuf;
++use std::sync::Arc;
++use std::time::{Duration, Instant};
++
++/// 拼接进度回调（在 Rust 后台线程调用，不要在里面做耗时操作）
++#[uniffi::export(with_foreign)]
++pub trait ConcatProgress: Send + Sync {
++    /// 0.0..=1.0
++    fn on_progress(&self, progress: f64);
++}
++
++fn concat_cancelled() -> MobileError {
++    MobileError::Failed { detail: MobileFailure::coded("cancelled", tr!("任务被取消了"), None) }
++}
++
++#[uniffi::export]
++impl MobileCore {
++    /// 按传入顺序拼接多段视频，返回输出文件路径。
++    /// 参数一致时用 concat demuxer 无损拼接（`-c copy`）；不一致时按可用编码器回退重新编码。
++    /// `out_dir` 为空时默认写入 `downloads_dir`（App 沙盒内可写目录）。
++    /// `progress` 进度回调限频（最多每 200ms 一次，完成时上报 1.0）。
++    /// `cancel` 取消时马上中止 ffmpeg 并删掉半成品，返回 `code = "cancelled"`。
++    pub async fn concat_videos(
++        &self,
++        inputs: Vec<String>,
++        out_dir: Option<String>,
++        progress: Option<Arc<dyn ConcatProgress>>,
++        cancel: Option<Arc<CancelToken>>,
++    ) -> Result<String, MobileError> {
++        let token = cancel.map(|c| c.token.clone()).unwrap_or_default();
++        if token.is_cancelled() {
++            return Err(concat_cancelled());
++        }
++        let paths: Vec<PathBuf> = inputs.into_iter().map(PathBuf::from).collect();
++        let target_dir = out_dir
++            .filter(|d| !d.trim().is_empty())
++            .map(PathBuf::from)
++            .unwrap_or_else(|| self.core.paths.movies.clone());
++        let tools = self.core.toolbox();
++        let mut task = AbortOnDrop(self.rt.spawn(async move {
++            let mut last_at: Option<Instant> = None;
++            let mut last_pct: f64 = -1.0;
++            let on_progress = move |p: f64| {
++                if let Some(cb) = &progress {
++                    let p = p.clamp(0.0, 1.0);
++                    let now = Instant::now();
++                    let due = last_at.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(200));
++                    if p >= 1.0 || (due && (p - last_pct).abs() >= 0.01) {
++                        last_at = Some(now);
++                        last_pct = p;
++                        cb.on_progress(p);
++                    }
++                }
++            };
++            tokio::select! {
++                biased;
++                _ = token.cancelled() => Err(concat_cancelled()),
++                r = captae_core::ffmpeg::concat(&tools, &paths, Some(target_dir.as_path()), on_progress) => {
++                    r.map(|p| p.display().to_string()).map_err(|e| crate::types::to_mobile(&e, ""))
++                }
++            }
++        }));
++        match (&mut task.0).await {
++            Ok(r) => r,
++            Err(e) => Err(crate::types::to_mobile(&anyhow::anyhow!("concat task: {e}"), "")),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{InitOptions, Platform};
++
++    fn open_test_core(dir: &std::path::Path) -> Arc<MobileCore> {
++        let _g = crate::tests::lang_lock();
++        MobileCore::new(InitOptions {
++            data_dir: dir.join("data").display().to_string(),
++            downloads_dir: dir.join("dl").display().to_string(),
++            platform: Platform::Android,
++            language: "zh-CN".into(),
++            native_lib_dir: None,
++        })
++        .unwrap()
++    }
++
++    #[test]
++    fn concat_pre_cancelled_returns_cancelled_code() {
++        let d = tempfile::tempdir().unwrap();
++        let core = open_test_core(d.path());
++        let cancel = CancelToken::new();
++        cancel.cancel();
++        let err = core
++            .rt
++            .block_on(core.concat_videos(vec!["a.mp4".into(), "b.mp4".into()], None, None, Some(cancel)))
++            .unwrap_err();
++        assert_eq!(err.detail().code, "cancelled");
++    }
++
++    #[test]
++    fn concat_requires_at_least_two_inputs() {
++        let d = tempfile::tempdir().unwrap();
++        let core = open_test_core(d.path());
++        let err = core
++            .rt
++            .block_on(core.concat_videos(vec!["only_one.mp4".into()], None, None, None))
++            .unwrap_err();
++        assert!(!err.detail().message.is_empty());
++    }
++}
+diff --git a/crates/captae-mobile/src/lib.rs b/crates/captae-mobile/src/lib.rs
+index 3b02378..3d2dc33 100644
+--- a/crates/captae-mobile/src/lib.rs
++++ b/crates/captae-mobile/src/lib.rs
+@@ -18,12 +18,14 @@ uniffi::setup_scaffolding!();
+ 
+ #[cfg(target_os = "android")]
+ mod android;
++mod concat;
+ mod engine;
+ mod import;
+ mod page;
+ mod remote;
+ mod types;
+ 
++pub use concat::*;
+ pub use engine::*;
+ pub use import::*;
+ pub use remote::*;
+@@ -123,7 +125,7 @@ impl Drop for Rt {
+ }
+ 
+ /// 被丢掉时结束后台任务（Swift / Kotlin 那边放弃了 await 时，读取信息也停下）
+-struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
++pub(crate) struct AbortOnDrop<T>(pub(crate) tokio::task::JoinHandle<T>);
+ 
+ impl<T> Drop for AbortOnDrop<T> {
+     fn drop(&mut self) {
+diff --git a/scripts/mobile/build-rust-android.sh b/scripts/mobile/build-rust-android.sh
+index 4273599..59a238e 100755
+--- a/scripts/mobile/build-rust-android.sh
++++ b/scripts/mobile/build-rust-android.sh
+@@ -69,8 +69,12 @@ mkdir -p "$OUT/kotlin/app/captae/core"
+ # 绑定从库里读 UniFFI 的元数据（library 模式）。mobile 配置去了符号，.so 里读不到元数据，
+ # 所以从这台电脑上编的同一份库（没去符号）里读：给 Swift / Kotlin 的接口和平台无关（android.rs 的 JNI 入口不经过 UniFFI）
+ cargo build -q -p captae-mobile --lib
++HOST_LIB_EXT="so"
++if [[ "$(uname -s)" == "Darwin" ]]; then
++  HOST_LIB_EXT="dylib"
++fi
+ cargo run -q -p captae-mobile --features bindgen --bin uniffi-bindgen -- \
+-  generate --library "$ROOT/target/debug/libcaptae_mobile.dylib" --language kotlin --out-dir "$OUT/kotlin" --no-format
++  generate --library "$ROOT/target/debug/libcaptae_mobile.${HOST_LIB_EXT}" --language kotlin --out-dir "$OUT/kotlin" --no-format
+ cp "$ROOT/crates/captae-mobile/kotlin/CaptaeTls.kt" "$OUT/kotlin/app/captae/core/"
+ 
+ echo "==> rustls-platform-verifier 的 Kotlin 部分"
+diff --git a/scripts/mobile/common.sh b/scripts/mobile/common.sh
+index f893075..e0aece4 100644
+--- a/scripts/mobile/common.sh
++++ b/scripts/mobile/common.sh
+@@ -57,6 +57,6 @@ mobile_check_paths() {
+ # 文件大小（字节）和 MB
+ mobile_size() {
+   local b
+-  b=$(stat -f %z "$1")
++  if stat -f %z "$1" >/dev/null 2>&1; then b=$(stat -f %z "$1"); else b=$(stat -c %s "$1"); fi
+   echo "$b 字节（$(awk -v b="$b" 'BEGIN{printf "%.1f", b/1000000}') MB）  $1"
+ }
