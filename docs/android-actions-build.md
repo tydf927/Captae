@@ -1,14 +1,7 @@
 # Captae Android Concat Patch & GitHub Actions Build
 
-This branch adds a standalone patch for Android video concatenation (`patches/captae-android-concat.patch`) and a manual-only GitHub Actions workflow (`docs/android-apk.yml`, ready to move to `.github/workflows/android-apk.yml`) to build an installable debug APK without signing secrets.
+This branch adds a standalone patch for Android video concatenation (`patches/captae-android-concat.patch`) and a manual-only GitHub Actions workflow (`.github/workflows/android-apk.yml`) to build an installable debug APK without signing secrets.
 
-> **Note on workflow file location:** Pushing directly to `.github/workflows/android-apk.yml` returned `403 Forbidden` because the GitHub MCP token does not have the `workflow` OAuth scope. The validated workflow YAML is staged at `docs/android-apk.yml` on this branch; move it into place with your normal Git credentials before dispatching:
-> ```bash
-> git checkout gemini/captae-android-actions
-> git mv docs/android-apk.yml .github/workflows/android-apk.yml
-> git commit -m "Enable manual Android debug APK workflow"
-> git push origin gemini/captae-android-actions
-> ```
 
 ## What the patch does
 
@@ -63,9 +56,8 @@ To respect this constraint:
 
 ### Running manually (after 2027-01-01)
 
-1. Move `docs/android-apk.yml` to `.github/workflows/android-apk.yml` on `gemini/captae-android-actions`.
-2. Open **Actions → Android Debug APK** in GitHub, click **Run workflow**, select branch `gemini/captae-android-actions`, and start the run; or run via GitHub CLI:
+1. Open **Actions → Android Debug APK** in GitHub, click **Run workflow**, select branch `gemini/captae-android-actions`, and start the run; or run via GitHub CLI:
    ```bash
    gh workflow run android-apk.yml --ref gemini/captae-android-actions
    ```
-3. Download the `captae-android-arm64-v8a-debug-apk` artifact within 24 hours (`retention-days: 1`) and install `app-arm64-v8a-debug.apk` on an `arm64-v8a` Android device (API 26+).
+2. Download the `captae-android-arm64-v8a-debug-apk` artifact within 24 hours (`retention-days: 1`) and install `app-arm64-v8a-debug.apk` on an `arm64-v8a` Android device (API 26+).
